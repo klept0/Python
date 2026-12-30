@@ -2,7 +2,7 @@
 
 Watches your internet connection, logs outages, tracks your external IP,
 and notifies you via [Apprise](https://github.com/caronc/apprise) when
-things change.
+things change. Runs on Windows, macOS, and Linux.
 
 ## Features
 
@@ -22,15 +22,64 @@ things change.
 
 ## Setup
 
+You need Python 3.10 or newer. The commands below use `python`; on macOS
+and Linux, use `python3` if `python` isn't available.
+
 ```bash
-pip install apprise
+python -m pip install apprise
 ```
 
-Speed tests need the official Ookla CLI. Without it, they are skipped:
+If pip reports an "externally managed environment" (common on newer Linux
+distros and Homebrew Python), install into a virtual environment and run
+the script with that environment's Python:
 
 ```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install apprise
+```
+
+### Speed test CLI (optional)
+
+Speed tests need the official
+[Ookla Speedtest CLI](https://www.speedtest.net/apps/cli). Without it,
+they are skipped and everything else still works.
+
+**Windows**
+
+```powershell
 winget install Ookla.Speedtest.CLI
 ```
+
+**macOS** (Homebrew)
+
+```bash
+brew tap teamookla/speedtest
+brew install speedtest
+```
+
+**Debian / Ubuntu**
+
+```bash
+curl -s https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh | sudo bash
+sudo apt-get install speedtest
+```
+
+**Fedora / RHEL**
+
+```bash
+curl -s https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.rpm.sh | sudo bash
+sudo yum install speedtest
+```
+
+For other systems, download the CLI from the Ookla page and put
+`speedtest` on your `PATH`, or set `SPEEDTEST_EXE` in the script to its
+full path.
+
+The Python `speedtest-cli` package is a different tool that can also
+install a `speedtest` command. It won't work here, so make sure the Ookla
+one is found first.
+
+### Notifications
 
 Create `apprise_urls.txt` in the same folder as the script — one
 notification URL per line, `#` for comments. See the file for examples
@@ -77,13 +126,27 @@ retention, and the single-instance lock port. For speed tests, set
 
 ## Running it long-term
 
-See the comment block at the bottom of `connection_monitor.py` for
-systemd (Linux), `nohup` (Linux/Mac), and Task Scheduler (Windows)
-setup notes. Whatever runs it needs its working directory set to the
-script's folder, since `apprise_urls.txt` and the log/state files use
-relative paths.
+Whatever runs the script needs its working directory set to the script's
+folder, since `apprise_urls.txt` and the log/state files use relative
+paths.
+
+- **Windows:** Task Scheduler, with an "At log on" trigger, `pythonw.exe`
+  as the program, `connection_monitor.py` as the argument, and the
+  script's folder as "Start in"
+- **Linux:** a systemd service (example unit in the comment block at the
+  bottom of `connection_monitor.py`)
+- **macOS / Linux, quick option:** run this from the script's folder. It
+  does not restart after a reboot:
+
+  ```bash
+  nohup python3 connection_monitor.py >/dev/null 2>&1 &
+  ```
 
 ## Security note
 
 `apprise_urls.txt` can contain real secrets (app passwords, API tokens).
 Don't commit it — add it to `.gitignore` (a starter one is included).
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).

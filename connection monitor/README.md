@@ -16,7 +16,7 @@ things change. Runs on Windows, macOS, and Linux.
 - Backs off its check interval during long outages instead of polling
   every 5 seconds for hours
 - Runs an Ookla speed test every 6 hours, logs results to `speedtest.csv`,
-  and notifies after 2 consecutive tests below the download threshold
+  and notifies when download or upload stays below your plan for too long
 - Refuses to run two copies at once
 - Rotates its main log daily, keeping 7 days
 
@@ -121,8 +121,25 @@ Stop with `Ctrl+C`.
 
 All settings are constants near the top of the script — check interval,
 failure threshold, heartbeat intervals, IP check interval/services, log
-retention, and the single-instance lock port. For speed tests, set
-`PLAN_DOWNLOAD_MBPS` and `SPEEDTEST_MIN_DOWNLOAD_MBPS` to match your plan.
+retention, and the single-instance lock port. Restart the monitor after
+changing them.
+
+### Plan speed alerts
+
+Set these to match the plan you pay for:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `PLAN_DOWNLOAD_MBPS` | `1000` | Download speed of your plan (1000 = 1 Gig) |
+| `PLAN_UPLOAD_MBPS` | `1000` | Upload speed of your plan |
+| `SPEEDTEST_ALERT_PERCENT` | `70` | A test is slow when it is below this percentage of the plan |
+| `SPEEDTEST_SLOW_ALERT_AFTER` | `60 * 60` | Seconds of consecutive slow tests before you get a message |
+| `SPEEDTEST_RETEST_INTERVAL` | `15 * 60` | Seconds between tests while speed is slow |
+
+With the defaults, you get a message once every test for an hour has been
+below 700 Mbps, and another when speed recovers. Download and upload are
+tracked separately, and one good test resets the clock. Set a plan speed
+to `0` to turn off alerts for that direction.
 
 ## Running it long-term
 

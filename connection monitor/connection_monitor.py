@@ -13,7 +13,7 @@ Continuously checks internet connectivity and:
     off its check rate during long outages
   - Refuses to run twice at once (single-instance lock)
   - Runs a periodic Ookla speed test, logs results to speedtest.csv, and
-    alerts when download speed stays below what the plan should deliver
+    alerts when download or upload stays below your plan for too long
 
 Run a single speed test on demand:
     python connection_monitor.py --speedtest
@@ -164,25 +164,24 @@ IP_CHECK_SERVICES = [
 IP_STATE_FILE = "last_known_ip.json"
 
 # --- Speed test ---------------------------------------------------------
-# Uses the official Ookla Speedtest CLI (install: winget install Ookla.Speedtest.CLI).
+# Uses the official Ookla Speedtest CLI (https://www.speedtest.net/apps/cli).
 # Python speedtest libraries undercount badly at gigabit speeds, so the
 # native CLI is used instead. If it can't be found, speed tests are skipped.
 SPEEDTEST_ENABLED = True
-SPEEDTEST_EXE = None              # None = auto-detect (PATH, then winget install dir)
+SPEEDTEST_EXE = None              # None = auto-detect (PATH, then winget dir on Windows)
 SPEEDTEST_INTERVAL = 6 * 60 * 60  # run a test every 6 hours while connected
 SPEEDTEST_FIRST_RUN_DELAY = 5 * 60  # first test 5 minutes after startup
 SPEEDTEST_TIMEOUT = 120           # seconds before a hung test is killed
 
-# Plan speed you pay for (Spectrum 1 Gig). Note this PC's NIC links at
-# 1 Gbps, so ~940 Mbps is the practical ceiling after protocol overhead.
+# The speeds you pay for, in Mbps (1000 = 1 Gig). Set either to 0 to skip
+# alerts for that direction. A 1 Gbps network port tops out around 940 Mbps.
 PLAN_DOWNLOAD_MBPS = 1000
-# Alert when download falls below this. Set an upload floor too if you
-# want one (0 = don't alert on upload).
-SPEEDTEST_MIN_DOWNLOAD_MBPS = 700
-SPEEDTEST_MIN_UPLOAD_MBPS = 0
-# Require this many CONSECUTIVE slow results before alerting, so one test
-# that ran while something else was hogging bandwidth doesn't page you.
-SPEEDTEST_SLOW_THRESHOLD = 2
+PLAN_UPLOAD_MBPS = 1000
+# A test counts as slow when it is below this percentage of the plan speed.
+SPEEDTEST_ALERT_PERCENT = 70
+# Alert once every test in a row has been slow for at least this long.
+# Download and upload are tracked separately; one good test resets the clock.
+SPEEDTEST_SLOW_ALERT_AFTER = 60 * 60
 # When a test comes back slow, re-test sooner than the normal interval.
 SPEEDTEST_RETEST_INTERVAL = 15 * 60
 
@@ -416,6 +415,15 @@ def find_speedtest_exe() -> str | None:
     return matches[0] if matches else None
 
 
+def speedtest_install_hint() -> str:
+    """How to install the Ookla CLI on the current operating system."""
+    if sys.platform == "win32":
+        return "Install with: winget install Ookla.Speedtest.CLI"
+    if sys.platform == "darwin":
+        return "Install with: brew tap teamookla/speedtest && brew install speedtest"
+    return "Install it from https://www.speedtest.net/apps/cli"
+
+
 def run_speedtest() -> dict | None:
     """
     Run one Ookla speed test. Returns a dict with download/upload in Mbps,
@@ -424,7 +432,7 @@ def run_speedtest() -> dict | None:
     """
     exe = find_speedtest_exe()
     if exe is None:
-        log.warning("Speedtest CLI not found — install with: winget install Ookla.Speedtest.CLI")
+        log.warning("Speedtest CLI not found. %s", speedtest_install_hint())
         return None
 
     log.info("Running speed test...")
@@ -470,10 +478,17 @@ def run_speedtest() -> dict | None:
         "server": f'{data["server"]["name"]} ({data["server"]["location"]})',
         "result_url": data.get("result", {}).get("url", ""),
     }
+    # The CLI occasionally reports a nonsensical negative bandwidth.
+    if result["download_mbps"] < 0 or result["upload_mbps"] < 0:
+        log.error("Speed test returned an invalid result (down %s, up %s Mbps); ignoring it.",
+                  result["download_mbps"], result["upload_mbps"])
+        return None
+
     log.info(
-        "Speed test: down %.1f Mbps (%d%% of plan) | up %.1f Mbps | ping %.1f ms | server %s",
-        result["download_mbps"], round(100 * result["download_mbps"] / PLAN_DOWNLOAD_MBPS),
-        result["upload_mbps"], result["ping_ms"], result["server"],
+        "Speed test: down %.1f Mbps%s | up %.1f Mbps%s | ping %.1f ms | server %s",
+        result["download_mbps"], percent_of_plan(result["download_mbps"], PLAN_DOWNLOAD_MBPS),
+        result["upload_mbps"], percent_of_plan(result["upload_mbps"], PLAN_UPLOAD_MBPS),
+        result["ping_ms"], result["server"],
     )
 
     try:
@@ -489,21 +504,64 @@ def run_speedtest() -> dict | None:
     return result
 
 
-def is_slow(result: dict) -> bool:
-    if result["download_mbps"] < SPEEDTEST_MIN_DOWNLOAD_MBPS:
-        return True
-    return bool(SPEEDTEST_MIN_UPLOAD_MBPS) and result["upload_mbps"] < SPEEDTEST_MIN_UPLOAD_MBPS
+def percent_of_plan(speed: float, plan: float) -> str:
+    """Text such as ' (92% of 1000 Mbps plan)', or '' if no plan speed is set."""
+    return f" ({round(100 * speed / plan)}% of {plan} Mbps plan)" if plan else ""
 
 
 def format_speed(result: dict) -> str:
     return (
-        f"Download: {result['download_mbps']} Mbps "
-        f"({round(100 * result['download_mbps'] / PLAN_DOWNLOAD_MBPS)}% of {PLAN_DOWNLOAD_MBPS} Mbps plan)\n"
-        f"Upload: {result['upload_mbps']} Mbps\n"
+        f"Download: {result['download_mbps']} Mbps"
+        f"{percent_of_plan(result['download_mbps'], PLAN_DOWNLOAD_MBPS)}\n"
+        f"Upload: {result['upload_mbps']} Mbps"
+        f"{percent_of_plan(result['upload_mbps'], PLAN_UPLOAD_MBPS)}\n"
         f"Ping: {result['ping_ms']} ms (jitter {result['jitter_ms']} ms)\n"
         f"Server: {result['server']}\n"
         f"Result: {result['result_url']}"
     )
+
+
+class SlowSpeedTracker:
+    """Tracks how long one direction has been continuously below plan."""
+
+    def __init__(self, label: str, key: str, plan_mbps: float):
+        self.label = label
+        self.key = key
+        self.minimum = plan_mbps * SPEEDTEST_ALERT_PERCENT / 100
+        self.reset()
+
+    def reset(self) -> None:
+        self.slow_since = None  # time.monotonic() of the first slow test
+        self.slow_tests = 0
+        self.alert_sent = False
+
+    @property
+    def is_slow(self) -> bool:
+        return self.slow_since is not None
+
+    def update(self, result: dict, now: float) -> None:
+        """Record a test result, and notify on sustained slowness or recovery."""
+        if result[self.key] >= self.minimum:
+            if self.alert_sent:
+                send_notification(f"Internet {self.label} Speed Recovered", format_speed(result))
+            self.reset()
+            return
+
+        if self.slow_since is None:
+            self.slow_since = now
+        self.slow_tests += 1
+        elapsed = now - self.slow_since
+        slow_for = format_duration(timedelta(seconds=elapsed))
+        log.warning("%s below %g Mbps for %s (%d consecutive slow tests).",
+                    self.label, self.minimum, slow_for, self.slow_tests)
+        if elapsed >= SPEEDTEST_SLOW_ALERT_AFTER and not self.alert_sent:
+            send_notification(
+                f"Internet {self.label} Speed Below Plan",
+                f"{self.label} has been below {self.minimum:g} Mbps "
+                f"({SPEEDTEST_ALERT_PERCENT}% of plan) for {slow_for}, "
+                f"across {self.slow_tests} consecutive tests.\n" + format_speed(result),
+            )
+            self.alert_sent = True
 
 
 def main() -> None:
@@ -547,12 +605,14 @@ def main() -> None:
 
     # Speed test tracking
     if SPEEDTEST_ENABLED and find_speedtest_exe() is None:
-        log.warning("Speedtest CLI not found — speed tests disabled. "
-                    "Install with: winget install Ookla.Speedtest.CLI")
+        log.warning("Speedtest CLI not found — speed tests disabled. %s",
+                    speedtest_install_hint())
     next_speedtest = time.monotonic() + SPEEDTEST_FIRST_RUN_DELAY
     last_speed_result = None
-    consecutive_slow = 0
-    slow_alert_sent = False
+    speed_trackers = [
+        SlowSpeedTracker("Download", "download_mbps", PLAN_DOWNLOAD_MBPS),
+        SlowSpeedTracker("Upload", "upload_mbps", PLAN_UPLOAD_MBPS),
+    ]
 
     try:
         while True:
@@ -584,6 +644,10 @@ def main() -> None:
                         f"Connection dropped at {outage_start.strftime('%Y-%m-%d %H:%M:%S')}",
                     )
                 connected = False
+                # Time spent offline shouldn't count as time below plan.
+                for tracker in speed_trackers:
+                    if not tracker.alert_sent:
+                        tracker.reset()
 
             elif not connected and raw_connected:
                 # A single successful check is enough to confirm restoration
@@ -654,26 +718,13 @@ def main() -> None:
             # test, which also keeps a saturated link from looking "down".
             if SPEEDTEST_ENABLED and connected and now_mono >= next_speedtest:
                 result = run_speedtest()
-                next_speedtest = time.monotonic() + SPEEDTEST_INTERVAL
                 if result is not None:
                     last_speed_result = result
-                    if is_slow(result):
-                        consecutive_slow += 1
-                        next_speedtest = time.monotonic() + SPEEDTEST_RETEST_INTERVAL
-                        log.warning("Speed below threshold (%d/%d consecutive slow tests).",
-                                    consecutive_slow, SPEEDTEST_SLOW_THRESHOLD)
-                        if consecutive_slow >= SPEEDTEST_SLOW_THRESHOLD and not slow_alert_sent:
-                            send_notification(
-                                "Internet Speed Below Plan",
-                                f"{consecutive_slow} consecutive tests below "
-                                f"{SPEEDTEST_MIN_DOWNLOAD_MBPS} Mbps.\n" + format_speed(result),
-                            )
-                            slow_alert_sent = True
-                    else:
-                        if slow_alert_sent:
-                            send_notification("Internet Speed Recovered", format_speed(result))
-                        consecutive_slow = 0
-                        slow_alert_sent = False
+                    for tracker in speed_trackers:
+                        tracker.update(result, now_mono)
+                any_slow = any(tracker.is_slow for tracker in speed_trackers)
+                next_speedtest = time.monotonic() + (
+                    SPEEDTEST_RETEST_INTERVAL if any_slow else SPEEDTEST_INTERVAL)
 
     except KeyboardInterrupt:
         log.info("Monitor stopped by user (Ctrl+C).")

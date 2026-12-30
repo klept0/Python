@@ -15,6 +15,8 @@ things change.
 - Console "still alive" status every 15 min + one daily Apprise heartbeat
 - Backs off its check interval during long outages instead of polling
   every 5 seconds for hours
+- Runs an Ookla speed test every 6 hours, logs results to `speedtest.csv`,
+  and notifies after 2 consecutive tests below the download threshold
 - Refuses to run two copies at once
 - Rotates its main log daily, keeping 7 days
 
@@ -22,6 +24,12 @@ things change.
 
 ```bash
 pip install apprise
+```
+
+Speed tests need the official Ookla CLI. Without it, they are skipped:
+
+```bash
+winget install Ookla.Speedtest.CLI
 ```
 
 Create `apprise_urls.txt` in the same folder as the script — one
@@ -43,6 +51,9 @@ python connection_monitor.py
 
 # Test your Apprise setup without starting the monitor
 python connection_monitor.py --test-notify
+
+# Run one speed test, log it, and print the result
+python connection_monitor.py --speedtest
 ```
 
 Stop with `Ctrl+C`.
@@ -53,6 +64,7 @@ Stop with `Ctrl+C`.
 |---|---|
 | `connection_monitor.log` | Full activity log (rotates daily, 7-day retention) |
 | `downtime.log` | One line per completed outage — nothing else |
+| `speedtest.csv` | One row per speed test (permanent, not rotated) |
 | `last_known_ip.json` | Last-seen external IP, so changes are still caught after a restart |
 | `apprise_urls.txt` | Your notification URLs (you create this — keep it out of git) |
 
@@ -60,7 +72,8 @@ Stop with `Ctrl+C`.
 
 All settings are constants near the top of the script — check interval,
 failure threshold, heartbeat intervals, IP check interval/services, log
-retention, and the single-instance lock port.
+retention, and the single-instance lock port. For speed tests, set
+`PLAN_DOWNLOAD_MBPS` and `SPEEDTEST_MIN_DOWNLOAD_MBPS` to match your plan.
 
 ## Running it long-term
 

@@ -6,3 +6,4 @@ connection_monitor.log
 connection_monitor.log.*
 downtime.log
 last_known_ip.json
+speedtest.csv

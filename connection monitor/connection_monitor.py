@@ -12,6 +12,11 @@ Continuously checks internet connectivity and:
   - Guards against false alarms from single dropped checks, and backs
     off its check rate during long outages
   - Refuses to run twice at once (single-instance lock)
+  - Runs a periodic Ookla speed test, logs results to speedtest.csv, and
+    alerts when download speed stays below what the plan should deliver
+
+Run a single speed test on demand:
+    python connection_monitor.py --speedtest
 
 Setup:
     pip install apprise
@@ -30,7 +35,11 @@ bottom of this file for systemd / Task Scheduler / nohup options).
 """
 
 import os
+import csv
+import glob
+import shutil
 import socket
+import subprocess
 import sys
 import time
 import json
@@ -153,6 +162,32 @@ IP_CHECK_SERVICES = [
 # Where the last-known IP is persisted, so a change is still detected
 # even if the script itself restarts (e.g. after a power outage / reboot).
 IP_STATE_FILE = "last_known_ip.json"
+
+# --- Speed test ---------------------------------------------------------
+# Uses the official Ookla Speedtest CLI (install: winget install Ookla.Speedtest.CLI).
+# Python speedtest libraries undercount badly at gigabit speeds, so the
+# native CLI is used instead. If it can't be found, speed tests are skipped.
+SPEEDTEST_ENABLED = True
+SPEEDTEST_EXE = None              # None = auto-detect (PATH, then winget install dir)
+SPEEDTEST_INTERVAL = 6 * 60 * 60  # run a test every 6 hours while connected
+SPEEDTEST_FIRST_RUN_DELAY = 5 * 60  # first test 5 minutes after startup
+SPEEDTEST_TIMEOUT = 120           # seconds before a hung test is killed
+
+# Plan speed you pay for (Spectrum 1 Gig). Note this PC's NIC links at
+# 1 Gbps, so ~940 Mbps is the practical ceiling after protocol overhead.
+PLAN_DOWNLOAD_MBPS = 1000
+# Alert when download falls below this. Set an upload floor too if you
+# want one (0 = don't alert on upload).
+SPEEDTEST_MIN_DOWNLOAD_MBPS = 700
+SPEEDTEST_MIN_UPLOAD_MBPS = 0
+# Require this many CONSECUTIVE slow results before alerting, so one test
+# that ran while something else was hogging bandwidth doesn't page you.
+SPEEDTEST_SLOW_THRESHOLD = 2
+# When a test comes back slow, re-test sooner than the normal interval.
+SPEEDTEST_RETEST_INTERVAL = 15 * 60
+
+# Every result is appended here as CSV (permanent record, not rotated).
+SPEEDTEST_LOG_FILE = "speedtest.csv"
 
 # ---------------------------------------------------------------------------
 # Logging setup
@@ -366,6 +401,111 @@ def check_for_ip_change(last_ip: str | None, context: str = "") -> str | None:
     return current_ip
 
 
+def find_speedtest_exe() -> str | None:
+    """Locate the Ookla speedtest CLI. Returns its path, or None if not installed."""
+    if SPEEDTEST_EXE:
+        return SPEEDTEST_EXE if os.path.exists(SPEEDTEST_EXE) else None
+    found = shutil.which("speedtest")
+    if found:
+        return found
+    # winget installs add a PATH entry that only new shells see, so also
+    # look in the winget package folder directly.
+    local = os.environ.get("LOCALAPPDATA", "")
+    matches = glob.glob(os.path.join(
+        local, "Microsoft", "WinGet", "Packages", "Ookla.Speedtest.CLI*", "speedtest.exe"))
+    return matches[0] if matches else None
+
+
+def run_speedtest() -> dict | None:
+    """
+    Run one Ookla speed test. Returns a dict with download/upload in Mbps,
+    ping, jitter, packet loss, server and result URL — or None on failure.
+    Every successful result is appended to SPEEDTEST_LOG_FILE.
+    """
+    exe = find_speedtest_exe()
+    if exe is None:
+        log.warning("Speedtest CLI not found — install with: winget install Ookla.Speedtest.CLI")
+        return None
+
+    log.info("Running speed test...")
+    # Don't flash a console window when running under pythonw / Task Scheduler.
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            [exe, "--accept-license", "--accept-gdpr", "-f", "json"],
+            capture_output=True, text=True, timeout=SPEEDTEST_TIMEOUT,
+            creationflags=creationflags,
+        )
+    except subprocess.TimeoutExpired:
+        log.error("Speed test timed out after %ss.", SPEEDTEST_TIMEOUT)
+        return None
+    except OSError as e:
+        log.error("Could not run speed test: %s", e)
+        return None
+
+    # Output may include non-JSON lines (license banner); use the result line.
+    data = None
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("type") == "result":
+                data = obj
+    if data is None:
+        log.error("Speed test failed (exit %s): %s", proc.returncode,
+                  (proc.stderr or proc.stdout).strip()[-300:])
+        return None
+
+    # Ookla reports bandwidth in bytes/second.
+    result = {
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "download_mbps": round(data["download"]["bandwidth"] * 8 / 1_000_000, 1),
+        "upload_mbps": round(data["upload"]["bandwidth"] * 8 / 1_000_000, 1),
+        "ping_ms": round(data["ping"]["latency"], 1),
+        "jitter_ms": round(data["ping"]["jitter"], 1),
+        "packet_loss": data.get("packetLoss", ""),
+        "server": f'{data["server"]["name"]} ({data["server"]["location"]})',
+        "result_url": data.get("result", {}).get("url", ""),
+    }
+    log.info(
+        "Speed test: down %.1f Mbps (%d%% of plan) | up %.1f Mbps | ping %.1f ms | server %s",
+        result["download_mbps"], round(100 * result["download_mbps"] / PLAN_DOWNLOAD_MBPS),
+        result["upload_mbps"], result["ping_ms"], result["server"],
+    )
+
+    try:
+        new_file = not os.path.exists(SPEEDTEST_LOG_FILE)
+        with open(SPEEDTEST_LOG_FILE, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=list(result.keys()))
+            if new_file:
+                writer.writeheader()
+            writer.writerow(result)
+    except OSError as e:
+        log.error("Could not write speed test log: %s", e)
+
+    return result
+
+
+def is_slow(result: dict) -> bool:
+    if result["download_mbps"] < SPEEDTEST_MIN_DOWNLOAD_MBPS:
+        return True
+    return bool(SPEEDTEST_MIN_UPLOAD_MBPS) and result["upload_mbps"] < SPEEDTEST_MIN_UPLOAD_MBPS
+
+
+def format_speed(result: dict) -> str:
+    return (
+        f"Download: {result['download_mbps']} Mbps "
+        f"({round(100 * result['download_mbps'] / PLAN_DOWNLOAD_MBPS)}% of {PLAN_DOWNLOAD_MBPS} Mbps plan)\n"
+        f"Upload: {result['upload_mbps']} Mbps\n"
+        f"Ping: {result['ping_ms']} ms (jitter {result['jitter_ms']} ms)\n"
+        f"Server: {result['server']}\n"
+        f"Result: {result['result_url']}"
+    )
+
+
 def main() -> None:
     lock = acquire_instance_lock()
     if lock is None:
@@ -404,6 +544,15 @@ def main() -> None:
     total_downtime = timedelta()
     last_console_heartbeat = time.monotonic()
     last_apprise_heartbeat = time.monotonic()
+
+    # Speed test tracking
+    if SPEEDTEST_ENABLED and find_speedtest_exe() is None:
+        log.warning("Speedtest CLI not found — speed tests disabled. "
+                    "Install with: winget install Ookla.Speedtest.CLI")
+    next_speedtest = time.monotonic() + SPEEDTEST_FIRST_RUN_DELAY
+    last_speed_result = None
+    consecutive_slow = 0
+    slow_alert_sent = False
 
     try:
         while True:
@@ -485,6 +634,12 @@ def main() -> None:
                     f"Outages so far: {outage_count}\n"
                     f"Total downtime so far: {format_duration(total_downtime)}"
                 )
+                if last_speed_result:
+                    heartbeat_msg += (
+                        f"\nLast speed test ({last_speed_result['timestamp']}): "
+                        f"{last_speed_result['download_mbps']} down / "
+                        f"{last_speed_result['upload_mbps']} up Mbps"
+                    )
                 log.info("Sending daily heartbeat notification.")
                 send_notification("Connection Monitor Heartbeat", heartbeat_msg)
                 last_apprise_heartbeat = now_mono
@@ -493,6 +648,32 @@ def main() -> None:
             if connected and (now_mono - last_ip_check >= IP_CHECK_INTERVAL):
                 last_ip = check_for_ip_change(last_ip, context="routine check")
                 last_ip_check = now_mono
+
+            # --- Periodic speed test -------------------------------------
+            # Runs synchronously: connectivity checks pause for the ~30s
+            # test, which also keeps a saturated link from looking "down".
+            if SPEEDTEST_ENABLED and connected and now_mono >= next_speedtest:
+                result = run_speedtest()
+                next_speedtest = time.monotonic() + SPEEDTEST_INTERVAL
+                if result is not None:
+                    last_speed_result = result
+                    if is_slow(result):
+                        consecutive_slow += 1
+                        next_speedtest = time.monotonic() + SPEEDTEST_RETEST_INTERVAL
+                        log.warning("Speed below threshold (%d/%d consecutive slow tests).",
+                                    consecutive_slow, SPEEDTEST_SLOW_THRESHOLD)
+                        if consecutive_slow >= SPEEDTEST_SLOW_THRESHOLD and not slow_alert_sent:
+                            send_notification(
+                                "Internet Speed Below Plan",
+                                f"{consecutive_slow} consecutive tests below "
+                                f"{SPEEDTEST_MIN_DOWNLOAD_MBPS} Mbps.\n" + format_speed(result),
+                            )
+                            slow_alert_sent = True
+                    else:
+                        if slow_alert_sent:
+                            send_notification("Internet Speed Recovered", format_speed(result))
+                        consecutive_slow = 0
+                        slow_alert_sent = False
 
     except KeyboardInterrupt:
         log.info("Monitor stopped by user (Ctrl+C).")
@@ -511,9 +692,23 @@ if __name__ == "__main__":
         help="Send a single test Apprise notification using APPRISE_URLS, then exit "
              "(does not start the monitor or require the instance lock).",
     )
+    parser.add_argument(
+        "--speedtest",
+        action="store_true",
+        help="Run one speed test, log it to the CSV, print the result, then exit "
+             "(add --notify to also send it as a notification).",
+    )
+    parser.add_argument("--notify", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    if args.test_notify:
+    if args.speedtest:
+        res = run_speedtest()
+        if res is None:
+            sys.exit(1)
+        print(format_speed(res))
+        if args.notify:
+            send_notification("Speed Test Result", format_speed(res))
+    elif args.test_notify:
         log.info("Running notification test...")
         _check_apprise_urls_configured()
         send_notification(
